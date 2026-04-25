@@ -1,0 +1,1250 @@
+---
+title: "Supplement"
+subtitle: "A Case Study of the Model Building Process"
+author: "Ellery Galvin"
+format:
+    pdf:
+        pdf-engine: lualatex
+        latex-output-dir: walkthrough_tex
+        keep-tex: true
+        geometry:
+            - top= 0.75in
+            - left= 0.75in
+            - right= 0.75in
+            - bottom= 0.75in
+        fig-align: center
+        fig-width: 7
+        toc: true
+        toc-depth: 1
+execute:
+    cache: true
+    code-references: true
+---
+
+
+# Introduction
+In the manuscript of this paper, the authors lay out a strategy for iteratively building models for data analysis.  This Quarto notebook written in R contains a case study to which we apply that strategy.  We will analyze an experiment designed to assess whether a prebiotic diet can mitigate the effects of two stressors on 5-HT1A receptor density in the Dorsal Raphe Nuclues (DRN) of rats; a paper dedicated to this experiment is in review (Hopkins et al. BBI).
+
+First, we will provide an overview of the experiment and the data collected.  Then, we will visit each of the key decision points discussed in the manuscript of the present paper.  In order we will,
+
+1. Select a model form,
+2. Choose which predictors and responses to include in the model
+3. Identify a response variable distribution that describes the data
+4. Account for non-independent response values, and
+5. Assess whether to use Bayesian modelling, ultimately proceeding with Bayesian techniques.
+
+Along the way, we will extensively utilise goodness-of-fit metrics, predictive checking, and overfitting indicators to assess and compare successive models.  Upon arriving at a recommended model, we will compare the results it suggests with those that would have been obtained with common methods in related literature.  We show that our approach, backed by various means of model comparison, changes our conclusions. 
+
+
+
+## The experiment
+
+We consider data collected by Hopkins et al.  The experiment used a factorial design randomly assigning rats to a three-way combination of
+- either `Prebiotic` (1), or a `Control` (0) diet represented by the `diet` variable.
+- either Chronic Disruption of Rhythms (CDR, 1) -- hours of light and dark periodically reversed -- or Normal Light Dark cycles (NLD, 0) represented by the variable `cdr` 
+- and at the end of the experiment, either acute Social Defeat (SD, 1) or Home Cage (HC, 0) represented by the variable `sdf`.
+
+The goal of the experiment was to evaluate whether a prebiotic diet mitigated the effects of the stressors.  After the experiment, researchers used in situ hybridization to study the density of 5-HT1A receptors in the Dorsal Raphe Nucleus (DRN), which is encoded as the `gray` variable; `gray` refers to the average brightness of pixels from images of the DRN.  The data each belong to one of 3 DRN regions (DRD, DRV, DRVL) represented by the unordered `drn.region` variable. In addition, measurements were divided into 11 rostrocaudal levels represented by the `rc.number` ordered variable. There were a total of 29 measurement locations per rat because each subregion belongs to a subset of the 11 rostrocaudal levels. 
+
+In the code block below, we load all of the R packages needed for this notebook.
+
+```{r}
+#| label: init
+#| output: false
+#| cache: false
+
+# Set a seed for the random number generator.
+# Reproduce exact results by setting the same seed.
+set.seed(9278)
+
+# Load packages for use in this notebook
+# For missing packages, use: install.packages("package.name") once
+library("tidyverse") # Data wrangling and plotting
+library("gridExtra") # For combining multiple plots
+library("ggridges") # For stacked density plots
+library("RColorBrewer") # For better colours in ggplot
+library("lme4") # Linear mixed models
+library("lmerTest") # Coefficient hypothesis testing with mixed models
+library("broom") # Extract results from linear models as dataframe
+library("glmmTMB") # Generalised linear models
+library("brms") # Bayesian models
+library("bayesplot") # Simplified plotting for Bayesian models
+
+# Load data as variable df
+# Load some non-statistical custom functions
+source("walkthrough.R") # Aux code by the authors
+```
+
+# Choosing the model form and which predictors to include
+We begin the iterative process of model building with the simplest viable model.  We will try out a linear model of main effects only.  We expect that the 5-HT1A density might vary with the experimental conditions and or with the locations within the DRN.
+```{r}
+#| label: lm.main
+
+# Fit a classical linear model
+lm.main <- lm( 
+
+    # Specify formula for model
+    # gray is receptor density, response variable
+    # diet / cdr / sdf are experimental conditions, either 0 or 1.
+    # drn.region is one of 3 categories: DRD, DRV, DRVL
+    # rc.number is one of 11 rostrocaudal levels, treated here as continuous.
+    gray ~ diet + cdr + sdf + drn.region + rc.number, # main effects only
+
+    # Use observed data to fit model
+    data = df # df is defined in walkthrough.R, it contains data from walkthrough.csv
+)
+
+# Show parameter estimates and goodness of fit metrics
+summary(lm.main)
+```
+
+Evidently, the location we consider in the DRN matters a great deal, and comparatively, the experimental effects seem small.  Thus, we will first optimise our control over the locations.  It's defensible to treat the rostrocaudal divisions as a continuous range, but if we think in three dimensional space and suppose that the anatomy of the DRN substantially differs across DRN regions, then it might actually be better to treat RC levels and DRN regions combined as a single factor instead.  This modelling change would reflect the belief that the rate of receptor density change between rostrocaudal levels is not constant, but may vary rostral to caudal or in different DRN regions.  Later, we will make a plot that proves this claim.  
+
+Let's try to model it by using a separate coefficient for each combination of rc.level and drn.region using the `loc` variable.
+```{r}
+#| label: lm.loc
+
+# Fit a classical linear model
+lm.loc <- lm(
+
+    # Specify formula for model
+    # loc is the combination of drn.region and rc.number,
+    # it is categorical with 37 levels
+    # e.g. DRD.1, DRD.2, ... DRV.2 ...
+    gray ~ diet + cdr + sdf + loc, 
+
+    # Use observed data to fit model
+    data = df)
+
+# Show parameter estimates and goodness of fit metrics
+summary(lm.loc)
+```
+
+Looking at the residual standard error and the adjusted $R^2$ (which accounts for penalizing the extra parameters), this model is much better, and it reveals a significant result for the `SD` condition.  Note that at this point, there is no longer any point to investigating nonlinear models because every predictor variable in the model is unordered and categorical.  We could instead have attempted to create some nonlinear function of the `rc.number` in combination with the `drn.region` to reflect their 3D interrelationships.  If we had some hypothesis about what that nonlinear function could be, doing so might help the model borrow information from nearby measurements to inform its estimates.  Absent such a hypothesis though, our approach with the `loc` variable effectively finds a mean effect for each combination of `rc.level` and `drn.region` combination independently.
+
+Let us take a moment to reflect on the causal relations at play.  
+
+The goal of the experiment is to study whether a prebiotic diet mitigates the effects of `cdr` and `sdf`.  That is, we want to find out if `diet` is a *moderator* for `cdr` and or `sdf`.  Thus, we should add interaction terms.  
+
+There are no true confounders in this case because the treatment assignment is random, and thus no variable can affect which rat received which treatment.  However, due to small sample sizes, it is possible that we are unlucky with treatment randomization such that some unmeasured variable that affects the outcome is unequally present in the experimental group.  Details of the experimental design like using carefully bred rats at similar ages in identical environments are all designed to minimise these unmeasured variables.
+
+Missing data is a collider in this experiment.  The caudal areas of the DRN are more difficult to prepare for in situ hybridization, resulting in more frequent missing data in these areas; `loc` causes missingness.  It also happens that the missingness is not evenly distributed between experimental groups; the treatment causes missingness.  This creates a problem: if we only analyze the complete cases, we accidentally create a false link between treatment group and brain region—and since brain region affects our outcome, that false link contaminates our results. We might "detect" a treatment effect that doesn't actually exist.  Our best move is to ensure `loc` is included in the analysis as a predictor. This choice blocks the effect of missingness by looking at the outcome within levels of `loc`. A more sophisticated approach might use causal inference methods like IP weighting that would enable us to measure the overall treatment effect rather than effects within each `loc`.
+
+There are no measured mediators in our model because `diet`, `cdr`, and `sdf`, are randomly assigned, and the `loc` variable takes all 29 values for every rat in the data with missing values removed.  There may be unmeasured mediators at play, such as the gut microbiome; the assignment of treatment with the prebiotic diet affects the microbiome, which in turn may influence the density of 5-HT1A receptors in the DRN.  If we find treatment effects, we won't know for sure whether those effects are direct causal links or downstream consequences.
+
+In summary, our analysis of moderators pushes us to use interaction terms in the model.  Our analysis of confounders suggests that our best defence is in the experimental design.  We identified data missingness as a collider, and concluded that the `loc` variable must remain in the model to protect against it.  We acknowledged that our model cannot distinguish between direct effects and mediated effects. 
+
+Let us assess interactions between `diet`, `cdr`, and `sdf`.
+
+```{r}
+#| label: lm.interaction.pairs
+
+# Fit a classical linear model
+lm.inter.pairs <- lm( 
+    
+    # Specify model formula
+    # The * character denotes the simultaneous interaction bw two variables
+    gray ~ diet + cdr + sdf + diet*cdr + diet*sdf + cdr*sdf + loc, 
+
+    # Use observed data to fit model
+    data = df 
+    
+)
+
+# Show parameter estimates and goodness of fit metrics
+# summary_except is defined in walkthrough.R
+# It produces the same summary, but excludes the loc param
+# This saves space in the manuscript
+summary_except(lm.inter.pairs, "loc")
+```
+
+This time, `sdf` alone now shows major significance, as do the interactions between prebiotics and each of CDR and SD.  However, the residual standard error and adjusted $R^2$ are only marginally better.  
+
+The double interaction model cannot distinguish between rats in the `Prebiotic.CDR.HC` or the `Prebiotic.CDR.SD` group.  If we want to understand what happens when `Prebiotic` diet is combined with `cdr`, averaged over the two cases for `sdf = 1` and `sdf = 0`,  we would take the `(Intercept)` for the model--which represents the average receptor density in the control group--add the effect of `diet`, add the effect of `cdr`, and add the `diet * cdr` interaction.  This averaged result could be misleading if the two cases differ substantially such that their average is not representative of the true behaviour.  A triple interaction can help suss this out.
+
+For good measure, let's test the triple interaction to see what happens.
+
+```{r}
+#| label: lm.interaction.triple
+
+# Fit a classical linear model
+lm.inter.triple <- lm( 
+
+    # Specify model formula
+    # The diet*cdr*sdf triple interaction implicitly includes all
+    # of the double interactions as well
+    gray ~ diet + cdr + sdf + diet*cdr*sdf + loc, 
+
+    # Use observed data to fit model
+    data = df 
+)
+
+# Show parameter estimates and goodness of fit metrics
+# Exclude estimates for the loc variable
+summary_except(lm.inter.triple, "loc")
+```
+
+Adding a triple interaction has very little effect on the adjusted $R^2$.  
+
+In this triple interaction model, the meanings of our parameters have changed.  The same sum we identified above: the intercept, plus `diet`, plus `cdr`, plus `diet * cdr` is now exactly equal to the average effect of being a rat in the `Prebiotic.CDR.HC` group.  That is `diet * cdr` is no longer an average over the two cases for `sdf = 0,1` because the `sdf = 1` case is captured by the triple interaction.
+
+
+Let's try one more variation where we build up our model by combinations of experimental groups instead of main effects and interactions.  This approach has the benefit that it more clearly reflects what actually happened in the experiment; each coefficient will now represent how each experimental condition differed from the control condition.  
+
+
+Let's compute the model with triple interaction terms that represent the experimental conditions.
+```{r}
+#| label: lm.experiment
+
+# Fit a classical linear model
+lm.experiment <- lm( 
+
+    # Specify model formula
+    gray ~ 
+        # Each term is like a triple interaction
+        diet.only + # diet.only = 1 when diet = 1, cdr = 0, and sdf = 0
+        cdr.only + # cdr.only = 1 when diet = 0, cdr = 1, sdf = 0
+        sdf.only + # etc
+        diet.cdr.only +
+        diet.sdf.only + 
+        cdr.sdf.only + 
+        diet.cdr.sdf + 
+        loc,
+
+    # Use observed data to fit model
+    data = df)
+
+# Show parameter estimates and goodness of fit metrics
+# Exclude estimates for the loc variable
+summary_except(lm.experiment, "loc")
+```
+
+Notice that this model's goodness of fit metrics are exactly equivalent to the triple interaction model, because it is representing exactly the same information from the variables in a different basis.  To see this, the reader may interested to note that `diet.only` is exactly equal to `diet` in the triple interaction model--but not in the double interaction model.  Similarly, `diet.cdr.only` is exactly equal to `diet + cdr + diet * cdr` in the triple interaction model--but not in the double interaction model.  One can continue so forth in this way.
+
+Though this model is hardly better than the double interactions model according to the adjusted $R^2$, we prefer it due to its interpretability.
+
+It might stand to reason that each location in the DRN reacts differently to the experimental conditions.  If we were to include parameters accordingly for every combination of location and experimental group, we would have in all $8 * 36 = 288$ parameters.  This model, when fitted with a dataset of about $2000$ observations, may be exceeding the information one could reasonably expect to extract from the data.  Heuristically, $2000 / 300 \approx 7$, so we can imagine that each parameter is supported by just $n=7$ data points.  In the model, we will expect that many of the parameters will have very large standard errors relative to the parameter estimates themselves.  Furthermore, even for parameters about which we have some confidence, we will be very concerned about overfitting the data.  This model may make poor predictions for new data. Let's see what happens if we fit such a model.
+
+```{r}
+#| label: lm.group.loc
+
+# Fit a classical linear model
+lm.group.loc <- lm(
+
+    # group.loc has 2 (diet) * 2 (cdr) * 2 (sdf) * 37 (loc) = 296 levels
+    # Effectively computes an average gray value for every combination
+    gray ~ group.loc, 
+    
+    # use observed data to fit model
+    data = df
+)
+
+# Retrieve summary information from the model
+out <- summary(lm.group.loc)
+
+# The list of parameters is several pages long due to group.loc.
+# Instead, extract just a couple goodness of fit metrics
+
+# paste concatenates strings
+print(paste("Adjusted R-squared:", out$adj.r.squared))
+print(paste("Multiple R-squared:", out$r.squared))
+```
+
+After adding these parameters, the `Adjusted R-squared` has decreased to `{r} out$adj.r.squared`--note that, as expected, the `Multiple R-squared` always increases when we add more variables to a model.  This suggests that the gains from the extra parameters are outweighed by the complexity of the model.  Therefore we prefer the simpler model with just the interactions for the experimental groups.
+
+
+## Predictive checking for linear regression
+Next, we conduct our first predictive check to assess just how well our preferred model performs.
+
+```{r}
+#| label: lm.experiment.predictive
+#| fig-height: !expr h.violin
+
+# Create a long form dataframe with both
+# Predicted and observed data.
+lm.experiment.df <- df  %>% # Take observed data
+    
+    # bind_cols adds new columns to df from output of simulate
+    # simulate uses the fitted model to predict new data
+    # nsim = 100 means 100 predictions per observed point
+    bind_cols(simulate(lm.experiment, nsim = 100)) %>%
+
+    # Pivot the new column in long form.
+    # pivot_longer_sim is contained in walkthrough.R
+    # It stacks the observed gray column on top of
+    # The simulated data, and labels each value
+    # With predicted/observed in a new column called data.source.
+    pivot_longer_sim()
+
+# Make a plot that compares predicted and observed data
+lm.experiment.plot <- 
+
+    # plot_predictive_aes is contained in walkthrough.R
+    # It accepts a ggplot object and adds basic styling common to
+    # all the predictive plots in this manuscript
+    plot_predictive_aes(
+
+        # Create the ggplot base
+        ggplot(
+            data = lm.experiment.df, # df created just above
+
+            # Set aesthetics for ggplot
+            # x-axis, 8 categories, 1 each experimental group
+            # y-axis is value of gray 
+            # fill sets a different colour for each data.source
+            # either predicted or observed.
+            mapping = aes(x = group, y = gray, fill = data.source)
+            )  +   
+
+            # add a pair of overlaid violin plots, 
+            # one pair for each experimental group, 
+            # where each pair is predicted/observed.
+            # alpha makes each violin 50% transparent to see overlap
+            # position_identity forces violins to be placed on top of 
+            # each other.
+            geom_violin(alpha = 1/2, position = position_identity()),
+        
+        # Specify plot name
+        "Linear Model Predictive Check"
+)
+
+# Print the plot
+lm.experiment.plot
+```
+
+The violins show the distribution of predicted receptor densities for each experimental group.  The shape of the predictive distribution is generally a bit too long and narrow.  Ordinarily, we would expect this because it's reasonable to assume that our data may be missing some rare possibilities. However, this diffusion has also created a physics violation wherein the model predicts negative receptor densities.  Furthermore, it does so in every experimental group, suggesting that the issue is a global one.
+
+In the following code, we report the number of negative receptor densities predicted.
+```{r}
+#| label: negative.densities
+
+# Compute the number of negative receptor densities predicted
+lm.experiment.df %>% 
+
+    # Consider only the predicted data, filter out observed
+    filter(data.source == "predicted") %>%
+
+    # Name two summary metrics, each computed from gray
+    summarize(
+        avg.negative.count = sum(gray < 0) / 100, # num times gray < 0 per sim
+        negative.freq = mean(gray < 0) # proportion times gray < 0
+    )
+```
+
+The violations are not egregious in number, but we will show in the next section that we can correct them with minimal effort. 
+
+ At this stage, were we to conclude our analysis, we would find: 
+
+* The anatomy of the DRN differs in receptor density across its main regions and rostrocaudal levels.   
+* Diet alone and SDF alone decreases receptor density substantially.  CDR alone may have no effect.
+* Diet and CDR together has a negative effect.  Diet and SDF together may not be different from control
+* CDR and SDF alone may significantly decrease densities.
+* All three conditions together may also decrease densities.
+* The experimental conditions and locations don't account for a significant amount of the variation in receptor densities.
+
+## Visualizing linear model fitted location parameters
+We could also visualise the baseline receptor densities of the DRN by creating a plot of confidence intervals for the location parameters we found.
+
+```{r}
+#| label: loc.lm.conf.int
+#| fig-height: !expr h.loc
+
+
+# Create a plot with confidence intervals for every 
+# loc parameter
+
+lm.base.receptor.density.plot <- ggplot( # Initialise ggplot base
+        
+        # Build a dataframe with confidence interval info
+        # to use as the data argument in ggplot
+        
+
+        # tidy extracts 95% confidence intervals for every parameter in 
+        # lm.experiment model object.  
+        tidy(lm.experiment, conf.int = TRUE) %>%
+
+            # filter out everything but the loc parameters
+            # term is column with names of parameters
+            # grepl returns true/false for each value
+            # in term containing the string "loc"
+            filter ( grepl("loc", term) ) %>% 
+
+            # remove the prefix "loc" from the remaining
+            # parameter names
+            mutate(
+                term = factor(
+                    str_remove(term, "loc"),
+                    levels = loc.levels
+                )
+            ) %>%
+            
+            # Extract the drn.region as a column so we 
+            # can color by it.
+            mutate(
+                drn.region = factor(
+                    str_split_i(term, fixed("."), 1),
+                    levels = drn.region.levels
+                )
+            ), 
+
+        # set the aesthetics for ggplot
+        # x axis is the point estimate for each loc
+        # y axis is categorical labels for each loc
+        # ordering of terms set in walkthrough.R
+        aes(x = estimate, y = term, color = drn.region)
+      ) +
+
+    # Add param estimate on x number line 
+    # one point for each loc
+    geom_point() +
+
+    # Add error bars low and high around each point
+    geom_errorbar(aes( xmin = conf.low, xmax = conf.high), width = 0.2) +
+
+    # Use professional colors for the different drn regions
+    scale_color_brewer(type = "qual", palette = 2) + 
+
+    # Use bw theme
+    theme_bw() + 
+
+    # Labels for plot title, x/y axis
+    labs(
+        title = "DRN Baseline Receptor Density",
+        y = "DRN Location",
+        x = "95% Confidence Intervals"
+    )
+
+# Print the plot
+lm.base.receptor.density.plot
+```
+
+We can see that both the DRN region and the rostrocaudal level play an important role.  Levels near the center of the range seem to have the highest 5-HT1A densities.  We note that the relationship between rostrocaudal level and receptor density is very non-linear.  Thus, our use of the `loc` parameter like a categorical factor will be better than using `rc.level` as a number.  Furthermore, note the shape formed by the bars in each colour (`drn.region`), is not identical.  That is, our choice to use `loc`, which contains 29 levels for each combination of `rc.level` and `drn.region`, will outperform using only a sum of effects `drn.region + rc.level`.
+
+# Choosing the response distribution
+We noted two deficiencies in our last model pertaining to the distribution of predicted observation replications.  The predictive distribution was somewhat too wide, and contained non-physical predictions in all experimental groups.  A standard linear regression assumes that the data are normally distributed with mean given by the a linear function of the predictors.  The normal distribution has unbounded support, which permits our non-physical predictions.  Let's look at the distribution of the response values to see if another choice of distribution can help.
+
+```{r}
+#| label: visualise.response.dist
+#| fig-height: !expr 2 * h.rc
+
+# Function for creating response variable density plots
+# within every possible combination of predictors.
+# In: 
+#    query is a string equal to one the experimental groups. 
+#    Form is "Control_or_Prebiotic.CDR_or_NLD.SD_or_HC"
+#    e.g. "Prebiotic.CDR.SD"  
+# Out:
+#    Styled ggplot object for query.  Plot has 37
+#    density plots, one for each loc,  stacked on 
+#    top of each other.
+plot.response.dist <- function(query) {
+
+    # Create ggplot base
+    ggplot (
+            # Use observed data, filter out all groups 
+            # except "query".  Note this operation will
+            # result in an empty plot if query is spelled
+            # incorrectly.
+            data = df  %>% filter(group == query), 
+
+            # y to hold rostrocaudal levels stacked up (loc = region.level, e.g. DRD.01)
+            # x to be number line marking values of gray
+            # Use loc (not rc.level) for y so each ridge is uniquely identified;
+            # rc.level repeats across regions and causes stat_density_ridges to drop y
+            aes(y = rc.level, x = gray, group = rc.level)
+        ) +
+
+        # Create stacked density plots for each group=loc
+        # geom_density doesn't allow both x/y aesthetics
+        geom_density_ridges(
+            alpha = 0.7, 
+
+            # bandwidth adjusts how smooth the density curves are.
+            # It should be large enough to see a general pattern, 
+            # but small enough to resolve the shape.
+            bandwidth = 3,
+            scale = 0.9,
+            rel_min_height = 0.01,    # prevent vanishing curves for small n
+            color = "black"
+        ) +
+
+        # Add the data points themselves on top of the plots
+        geom_point() + 
+
+        # Create a separate panel for each DRN region to 
+        # improve readability
+        facet_wrap(vars(drn.region), nrow = 2, ncol = 3) +
+
+        # x = 0 to 4 takes up same length as y = 0 to 1
+        coord_fixed(ratio = 4) +
+
+        # By default, density curves will continue off to 
+        # negative values of gray.  The true distributions
+        # are cut off at zero, so we specify that gray values
+        # visible on plot between 0 and 34 (bit more than max).
+        scale_x_continuous(limits = c(0, 34)) + 
+
+
+        # Use bw theme
+        theme_bw() + 
+
+        # Label plot with title and x/y axes.
+        labs (
+            title = "Response Distribution Within Predictor Levels",
+            x = "Gray",
+            y = "DRN Location"
+        )
+}
+
+# Compute this plot using the function for every experimental group
+# Map applies the function plot.response.dist (or any function) to the
+# vector unique(df$group) (or any vector).  Map allows the researcher
+# to do the same operation many times.
+res <- map( 
+    
+    # df$group contains the experimental group label for every obsv
+    # unique finds the 8 possible values and returns a vector
+    # e.g. c("Prebiotic.NLD.SD", "Control.NLD.SD", ...)
+    unique(df$group), 
+
+    # function defined just above for making density plots
+    plot.response.dist)
+
+# res, short for result, is a list of plots for each group.
+# There are too many to show all at once in this doc,
+# So we show the plots for the first group.  Specify numbers
+# 1 through 8 to see others.
+res[[5]]
+```
+
+We have plotted cross-sections of the data for every possible combination of the experimental conditions--eight in total.  One experimental group is shown in each of the list elements in `res`.  Feel free to explore the other plots.  Within one frame, each plot in the vertical stack shows the distribution of measured data in the corresponding location of the DRN.  By observation, we can see many distributions skewed either right or left, distributions that are cut off at `gray == 0`, and some symmetric distributions centred to the right.  The whole of the data is bounded between zero and about thirty two.  We hypothesise that a beta regression may be a good choice because it can accommodate this wide variety of shapes.   The lognormal distribution could also be a feasible option, but it can't create left skewed shapes.  For brevity, we omit here an analysis with the lognormal distribution.
+
+A priori, a scientist might reason that receptor densities have a clear lower bound at zero, but a more nebulous upper bound somewhere greater than the maximal observation from our data set.  We believe this upper bound exists because there is likely a network of feedback mechanisms that prevent the formation of new receptors past a certain point.  Eventually, it may behove us to model this upper bound explicitly, but for simplicity now, we will guess that it is about one more than the maximal observation.  
+
+Beta regression is a kind of linear modelling where each data point is assumed to be drawn from a beta distribution (instead of normal distribution) with mean given by a linear predictor.  It is also possible to simultaneously model the precision of this beta distribution--the second parameter.  In the plots above, a few distributions are extra narrow or extra diffuse, so modelling the precision separately may be interest eventually, but is probably not necessary as a starting point. For our purposes we will assume the precision is constant and independent of the predictors for simplicity.  The beta distribution is distinctive because it is limited to values between 0 and 1, exclusive, and it can take a wide variety of different shapes.  Both of these features might improve our model.  To scale our data to fit between 0 and 1, we first divide through by one more than the maximum observation so we can fit the beta regression.  A full analysis may have to experiment with choosing the right scaling, but we will omit this effort here.
+
+
+## Choosing a link function
+Let's replicate the same linear predictor in a beta regression.  To do so, we will also have to choose a link function that couples the linear predictor to the parameters of the beta distribution.  The most common options are the logit, the log, and the probit links.  The log link isn't a good fit because we wouldn't expect for the experimental effects to be multiplicative.  The logit and probit links will both restrict the predicted means to values between 0 and 1.  The two options provide slightly different interpretations for the resulting parameters, but the two functions have a very similar shape, so they are likely to perform similarly.  It is appropriate to try both and see which model is better.
+```{r}
+#| label: beta.link
+
+# Fit beta regression with logit link.
+
+# glmmTMB fits classical generalised linear models
+beta.logit <- glmmTMB(
+
+    # gray.scaled = gray / (max(gray) + 1)
+    gray.scaled ~ 
+        diet.only +
+        cdr.only +
+        sdf.only + 
+        diet.cdr.only +
+        diet.sdf.only + 
+        cdr.sdf.only + 
+        diet.cdr.sdf + 
+        loc,
+    
+    # specify the response distribution
+    # pick beta family with the logit link
+    family = beta_family(link = "logit"),
+
+    # fit observed data
+    data = df
+)
+
+# Print goodness of fit metrics for logit.
+print("logit link")
+paste("AIC:", AIC(beta.logit))
+paste("BIC:", BIC(beta.logit))
+
+# fit classical beta model with probit link
+beta.probit <- glmmTMB(    
+    gray.scaled ~ 
+        diet.only +
+        cdr.only +
+        sdf.only + 
+        diet.cdr.only +
+        diet.sdf.only + 
+        cdr.sdf.only + 
+        diet.cdr.sdf + 
+        loc,
+
+    # specify link = "probit"
+    family = beta_family(link = "probit"),
+
+    # use observed data
+    data = df
+)
+
+
+# Print goodness of fit metrics for probit
+print("probit link")
+paste("AIC:", AIC(beta.probit))
+paste("BIC:", BIC(beta.probit))
+```
+
+We compare the AIC and BIC for the two link functions.  As expected, performance is very similar.  The logit model does sport a slightly better--lower--AIC and BIC.
+
+When the results are this close, it's sensible to choose the link according to the desired interpretation of the parameters.  Under the logit link, the coefficients represent changes in log odds of the scaled density.  One useful conceptualization here is that exponentiating the coefficients yields a percent change to the scaled density.  Under the probit link the coefficients represent changes in z-scores of the scaled densities.  In this situation, the logit link corresponds to a more useful interpretation.
+
+Let's take a look at the results.
+
+```{r}
+#| label: beta.probit.summary
+
+summary(beta.logit)
+```
+
+It appears that the prebiotic diet alone and social defeat alone decrease the receptor density  Combining CDR with the prebiotic diet results in an decrease in 5-HT1A receptor density.  Combining CDR with SD, or combining all three conditions also results in a decrease.  At this stage, our original linear model agrees with the generalised linear model.
+ 
+
+## Predictive checking for the beta regression
+We'd now like to know whether the beta regression has improved upon the least squares regression.  Unfortunately, we cannot use quality of fit metrics like the AIC or BIC because they require that the models being compared use the same distribution for the response variable.  Instead, we will use visual predictive checking.  Let's generate the same violin plots we previously made for the classical linear regression.
+
+```{r}
+#| label: beta.predictive
+#| fig-height: !expr 2 * h.violin
+
+# Simulate data from the beta logit model and
+# combine it in long form with the observed data
+beta.logit.df <- df  %>%
+
+    bind_cols(simulate(beta.logit, nsim = 100)) %>%
+
+    # scale_beta_to_upper_limit() is from walkthrough.R
+    # it takes the values between 0 and 1 output by the simulation
+    # and returns them to the original scale
+    scale_beta_to_upper_limit() %>%
+
+    pivot_longer_sim()
+
+# Visualise the output of the simulation relative to observations
+beta.logit.plot <-
+
+    # add common aesthetics to ggplot base below
+    plot_predictive_aes(
+        
+        # Construct ggplot base 
+        ggplot(
+            data = beta.logit.df, 
+
+            mapping = aes(x = group, y = gray, fill = data.source)
+        )  +  
+
+            geom_violin(alpha = 0.5, position = position_identity()
+        ),
+
+        # Name of the plot 
+        "Beta Model Predictive Check"
+)
+
+
+
+# Show the best linear model predictive check above the new check.
+grid.arrange(lm.experiment.plot, beta.logit.plot, ncol = 1)
+```
+
+These plots no longer reflect non-physical values, and the differences between the predictions and the observations are smaller for the generalised model. However, the predictions are still consistently too often in the center of the range.
+
+At this point, we will prefer the beta model because it more accurately captures the distribution of the data.
+
+
+# Handling relations between response values
+For the next step in the modelling process, we use our knowledge of the structure in the data.  The data points are not independent because large groups of them all belong to the same animal.  In addition, our domain knowledge indicates that the animals are likely to be very different from one another, so it will be important to model this structure.  To do so, we add mixed effects to our beta regression.
+
+We have two kinds of parameters in our model so far, intercepts that describe the baseline receptor densities in the DRN, and slopes that describe changes to receptor density caused by membership in each experimental group.  The simplest modelling choice will be to install random effects for the intercept term in our model.  The interpretation of this choice is that every rat will be permitted to have an average receptor density across the DRN somewhat greater or lesser than the global average.  The relative densities in each individual location will remain fixed across the population.
+
+The `glmmTMB` package natively supports mixed effects modelling.
+```{r}
+#| label: mixed.beta
+
+# Fit a mixed effects beta regression
+beta.mixed.inter <- glmmTMB(    
+
+    # Formula to fit
+    gray.scaled ~ 
+
+        # Allow the average receptor density,
+        # the global intercept term = 1,
+        # to be randomly different for each rat.
+        # The differences are normally distributed.
+        (1 | rat) + 
+
+        # The rest of the formula is the same
+        diet.only +
+        cdr.only +
+        sdf.only + 
+        diet.cdr.only +
+        diet.sdf.only + 
+        cdr.sdf.only + 
+        diet.cdr.sdf + 
+        loc,
+    
+    family = beta_family(link = "logit"),
+
+    data = df
+)
+
+
+summary(beta.mixed.inter)
+```
+
+It is usually not recommended to compare AIC and BIC values between fixed and mixed models.  We note that the mixed model no longer shows all the same main effects that our fixed model sported.  We'll look at that more soon.
+
+We may also consider adding random intercepts for each individual location, but this is impossible because each rat has only one measurement in each location.  The final option is to try random slopes on the experimental effects.  Since we have no a priori reason to consider only a subset of the experimental effects, we might use all of them. However, this model will never work because each rat only experiences one experimental condition.  It does not make sense for data about a rat belonging to the `diet.only` group to contain any information about how that rat might differ from the global average effect `cdr.only`.  The `diet.only` rat has straight zeros across the `cdr.only` column.  Thus, the model will fail to converge.  For good measure, let us see what would happen were we to try fitting this model anyway.
+
+```{r}
+#| label: convergence.fail
+#| eval: false
+
+# This code produces convergence warning messages
+# It is echoed here, but not executed
+# Run the code in your own notebook to see the errors
+
+# Fit a mixed effects model with random slopes for
+# every experimental group
+failed.convergence <- glmmTMB(        
+
+    # Specify model formula
+    gray.scaled ~ 
+
+
+        diet.only +
+        cdr.only +
+        sdf.only + 
+        diet.cdr.only +
+        diet.sdf.only + 
+        cdr.sdf.only + 
+        diet.cdr.sdf + 
+
+        # Each here adds a random effect for each rat.
+        # e.g. the effect of diet.only are allowed
+        # to vary for each rat about a global average.
+        (diet.only | rat) +
+        (cdr.only | rat) +
+        (sdf.only | rat) + 
+        (diet.cdr.only | rat) +
+        (diet.sdf.only | rat) + 
+        (cdr.sdf.only | rat) + 
+        (diet.cdr.sdf | rat) + 
+        loc,
+    
+    family = beta_family(link = "logit"),
+
+    data = df
+)
+
+summary(failed.convergence)
+```
+
+In this case, the fitting routine didn't complain.  Yet if we examine the results, the AIC, BIC, and loglik are all undefined.  The column full of variances for random effects is telling; it shows that almost all the variances are practically zero.  In addition, several of the correlations are extremely high.  These features indicate that the fit is very unstable and untrustworthy.
+
+Sometimes we can tweak the optimiser and various control parameters to get around the convergence issues, but 99% of the time, convergence issues indicate that the model is poorly specified, as is the case here.  
+
+
+
+## Predictive check for mixed effects beta regression
+Let us conduct another predictive check, now adding the random intercepts mixed model.
+```{r}
+#| label: mixed.beta.predictive
+#| fig-height: !expr 3 * h.violin
+
+# Simulate predicted data and combine
+# the predicted data with the observed data.
+beta.mixed.inter.df <- df  %>% 
+
+    # Append the simulated data as a new column.
+    # use.u = TRUE means that simulate will utilise the
+    # random intercept computed for each rat to generate new data.
+    # if use.u = FALSE, the predictions are computed from the global
+    # effects only.
+     bind_cols(simulate.glmm(beta.mixed.inter, re.form = NULL, nsim = 100))  %>%
+    # bind_cols( predict(beta.mixed.inter, newdata = df, type = "response")) %>%
+
+    # convert 0 to 1 back into original scale
+    scale_beta_to_upper_limit() %>%
+
+    pivot_longer_sim()
+
+
+beta.mixed.inter.plot <- 
+
+    plot_predictive_aes(
+
+        # Create the ggplot base
+        ggplot(
+            data = beta.mixed.inter.df, # df created just above
+
+            mapping = aes(x = group, y = gray, fill = data.source)
+        )  +  
+            geom_violin(alpha = 0.5, position = position_identity()
+        ),
+
+        # Name of the plot 
+        "Mixed Beta Model Predictive Check"
+)
+
+
+# Combine all three of the last three successful models.
+grid.arrange(
+    lm.experiment.plot, beta.logit.plot, beta.mixed.inter.plot, 
+    ncol = 1, top = "Compare 3 best candidate models with 1 simulated prediction" )
+```
+
+We note that the new model isn't obviously better when viewed on this scale.  That's because the random effects are small compared to those of the locations. To see the benefits of the mixed model we can also examine the predictive fit for individual rats.  Because the mixed model assigns each rat its own random intercept, we expect the mean predicted values for each rat to track the observed values better than the fixed-effects models would.
+
+```{r}
+#| label: mixed.beta.rat.predictive
+#| fig-height: !expr h.violin
+
+# Draw a random sample of 12 rats to examine per-rat model fit
+chosen.rats <- sample(unique(df$rat), 12)
+rat.levels <- as.character(sort(chosen.rats))
+
+# Compute one observed mean per rat from the original data.
+observed.rat.df <- df %>%
+    filter(rat %in% chosen.rats) %>%
+    mutate(rat = factor(as.character(rat), levels = rat.levels)) %>%
+    group_by(rat) %>%
+    summarize(gray = mean(gray), .groups = "drop") %>%
+    mutate(model = "observed")
+
+# Compute one predicted mean per rat from the fixed-effects beta model.
+fixed.rat.df <- beta.logit.df %>%
+    filter(rat %in% chosen.rats, data.source == "predicted") %>%
+    mutate(rat = factor(as.character(rat), levels = rat.levels)) %>%
+    group_by(rat) %>%
+    summarize(gray = mean(gray), .groups = "drop") %>%
+    mutate(model = "fixed-effects")
+
+# Compute one predicted mean per rat from the mixed-effects beta model.
+mixed.rat.df <- beta.mixed.inter.df %>%
+    filter(rat %in% chosen.rats) %>%
+    filter(data.source == "predicted") %>%
+    mutate(rat = factor(as.character(rat), levels = rat.levels)) %>%
+    group_by(rat) %>%
+    summarize(gray = mean(gray), .groups = "drop") %>%
+    mutate(model = "mixed-effects")
+
+# Combine observed means with fixed and mixed model prediction means.
+rat.compare.df <- bind_rows(observed.rat.df, fixed.rat.df, mixed.rat.df) %>%
+    mutate(model = factor(model, levels = c("observed", "fixed-effects", "mixed-effects")))
+
+# Make one grouped bar chart:
+# one rat per x-axis group with three bars in each group.
+ggplot(
+    data = rat.compare.df,
+    mapping = aes(y = gray, x = rat, fill = model)
+) +
+    geom_col(alpha = 0.8, position = position_dodge(width = 0.8), width = 0.7) +
+    coord_cartesian(ylim = c(6, 17)) +
+    scale_fill_brewer(
+        palette = "Set1",
+        name = "Source",
+        labels = c("Observed", "Fixed-effects", "Mixed-effects")
+    ) +
+    theme_bw() +
+    theme(
+        axis.text.x = element_text(
+            angle = 45,
+            vjust = 0.5
+        )
+    ) +
+    labs(
+        x = "Rat",
+        y = "Receptor Density",
+        title = "Per-Rat Mean Comparison of Beta Models: Observed vs Fixed vs Mixed"
+    )
+```
+
+Now the benefit of mixed effects is clear.  The green bar, the mixed effects model, is always closer to the red bar, the observed data, than the fixed effects model.
+
+Let us take a look at the fit for our best model so far: the mixed beta regression.
+```{r}
+#| label: mixed.beta.summary
+
+summary(beta.mixed.inter)
+```
+
+The location parameters are still of great importance, as is social defeat alone and the combination `diet.cdr.only`.  However, several effects that were significant in the fixed beta model are no longer as important.  We note that adding a prebiotic diet to social defeat results in "no difference from control", an indication that our hypothesis could be correct: "a prebiotic diet might mitigate the effect of social defeat."  However, our classical model gives us no way to test this claim explicitly.
+
+Examine the standard deviation of the random intercepts and note that it is about as large in magnitude as any of the experimental effect estimates.  This means that the variability between rats is comparable with the average experimental effect.  It will be difficult to yield significant results without a substantial sample size.  In the next section, we will address this shortcoming with Bayesian modeling.
+
+
+# Choosing whether to incorporate Bayesian methods
+Faced with a desire for improved assessment of our hypothesis under the pressures of an inadequate sample size, we can still extract meaningful information from our model by switching to a Bayesian framework.  Bayesian inference provides full information about the uncertainty in parameter estimates, including not only standard errors, but the entire shape of the distribution of possible parameter values.  With this information, we can provide Bayesian credible intervals, and we can compute detailed probabilities that are inaccesible to the classical model.
+
+The `brms` package provides a readymade framework.  The next code chunk will take a minute to run because Bayesian model fitting is more computationally expensive, and it requires transforming R code into C code and compiling.  The `brm` function used below is similar to `glmmTMB`, but it has additional options specific to Bayesian models.  Bayesian model fitting works by producing several chains of best guesses for the parameters.  Using multiple chains helps ensure that the fitting process has converged by checking whether the chains are similar, and it provides a good way to utilise parallelised computing.  The `cores` argument allows the user to specify how many CPU cores to use, if available.  
+
+There is also an argument called `prior` which can be used to specify the user's prior knowledge of the parameters.  When it is not included, `brm` uses general defaults that assume as little as possible.  A full discussion of choosing priors is beyond the scope of this worked example, so we omit the process.
+
+```{r}
+#| label: bayes.fit
+
+# Fit the same model with Bayesian methods
+
+# The Bayesian fit takes a while to run.  If you return to
+# this notebook multiple times, it is helpful to save the output
+# of the fit as a binary object that you can load in subsequent sessions
+# without refitting the model.
+
+# File name for saved object
+model.file <- "beta.mixed.inter.bayes.rds"
+
+# Check whether the fitted object already exists in the current directory
+if (file.exists(model.file)) { # If it exists
+
+    # Read in the existing fit to avoid recomputing it
+    beta.mixed.inter.bayes <- readRDS(model.file)
+
+} else { # If it doesn't exist
+
+    # Use brm to fit a Bayesian mixed effects beta regression
+    beta.mixed.inter.bayes <- brm(  
+        gray.scaled ~ 
+            (1 | rat) + 
+            diet.only +
+            cdr.only +
+            sdf.only + 
+            diet.cdr.only +
+            diet.sdf.only + 
+            cdr.sdf.only + 
+            diet.cdr.sdf + 
+            loc,
+        family = Beta(link = "logit"),
+        prior = c(
+            set_prior("student_t(3, 0, 10)", class = "Intercept"),
+            set_prior("normal(0,5)", class = "b")
+        ),
+        data = df,
+        iter = 4000, # Use more iterations for more accurate results
+        chains = 4, # Use fewer chains for test runs, and more chains for better results 
+        cores = 1 # If your machine has multiple cores, set cores up to the number of chains.
+    )
+
+    # Save the object for use later
+    saveRDS(beta.mixed.inter.bayes, file = model.file)
+
+}
+
+
+# Summarise the model
+summary(beta.mixed.inter.bayes)
+```
+
+Observe first that all the parameter estimates approximately agree with the classical model; we expect this behaviour because we didn't supply informative priors.  For a Bayesian model, we expect that `Rhat` is very nearly one. This metric measures whether the chains agree; your exact choices may vary depending on how much accuracy is needed, but in general `Rhat` should be within $0.05$ of one, else the model may not make good inferences.  `ESS` stands for Effective Sample Size, and it can be understood as such.  If `Bulk_ESS` or `Tail_ESS` are small, then the results are not reliably accurate.  Running the chains for more iterations may help, but may also be computationally expensive.  Numbers in the hundreds or thousands meet the needs of most researchers, but the ideal sample size will always depend on how much precision is required.  All of these measures look good for our model.
+
+## Posterior predictive checking for Bayesian mixed effects beta regression
+
+Let's do a posterior predictive check to see how well our model makes predictions.  This time, we'll take advantage of a plotting function from the `bayesplot` package that produces density plots instead of violins.  These density plots provide a good way to see each predictive simulation individually in comparison to the observed data.
+
+```{r}
+#| label: bayes.predictive
+#| fig-height: !expr 2 * h.ppc.dens
+
+# Compute 10 simulated datasets from the bayes model
+# Output is an array with 10 rows, and 1 column for each predicted
+# data point.
+posterior_predictive_samples <- 
+
+    # Built in function for simulating datasets
+    posterior_predict( 
+        
+        # Fitted bayesian model object
+        beta.mixed.inter.bayes, 
+
+        # Number of simulated datasets
+        ndraws = 10
+    
+    # Rescale values between 0 and 1 to the original scale
+    )  * beta.upper.limit
+
+
+# Make a series of density plots comparing the predictions 
+# with the observed data in each experimental group.
+# Use the bayesian model
+beta.mixed.inter.bayes.density.plot <-  
+
+        # Function from bayesplot that produces the density plots
+        # Output is a ggplot object
+        ppc_dens_overlay_grouped(
+
+            # The observed data
+            y = df$gray, 
+
+            # The array created above with predictions
+            yrep = posterior_predictive_samples, 
+
+            # Group the data by experimental group
+            # Create one plot per group
+            group = df$group
+        ) +
+
+        # Match the y axis on both plots
+        scale_y_continuous(limits = c(0,0.065)) + 
+
+        # Apply bw theme
+        theme_bw() +
+
+        # Add a title
+        labs(
+            title = "Bayesian Mixed Beta Model Predictive Check"
+        )
+
+# Repeat the process with the classical model for comparison
+beta.mixed.inter.density.plot <-
+
+    # Create the density plots
+    ppc_dens_overlay_grouped(
+
+        y = df$gray, 
+
+        # Creating the expected array is tricky.
+        # Simulate returns a dataframe, so we call as.matrix (special array object).
+        # The matrix has been transposed with one row per data point and 10 columns.
+        yrep = beta.upper.limit * t(as.matrix(simulate(beta.mixed.inter, nsim = 10))),
+
+        group = df$group
+    ) +
+
+    # Match the y axis on both plots
+    scale_y_continuous(limits = c(0,0.065)) + 
+
+    # Apply bw theme
+    theme_bw() +
+
+    # Create title
+    labs(
+        title = "Frequentist Mixed Beta Model Predictive Check"
+    )
+
+# Combine the density plots for comparison
+classical.bayes.compare <- grid.arrange(
+
+    beta.mixed.inter.density.plot,
+    beta.mixed.inter.bayes.density.plot,
+
+    # vertical stack with title
+    ncol = 1, top = "Predictive Checking with Density Plots"
+)
+
+```
+
+The light blue curves, model predictions, form a spread around the dark blue curves, observed data.  We have a fairly strong fit.  Comparing the two models, it would seem that the classical model performs about as well as the Bayesian model.  Again, this is expected because we are fitting the same model, just in two different ways. 
+
+## Checking for overfitting and model sensitivity
+
+Ideally, we would perform leave-one-out cross validation with the Bayesian model.  The next best move is to use a smaller number of folds, maybe five.  We fit the model to 4/5 of the data, and then compare its predictions to the distribution of the remaining 1/5 of the data.  We omit this work in this walkthrough.
+
+A complete analysis would also assess the sensitivity of `beta.mixed.inter.bayes` by trying out a variety of sensible priors, scaling factors (e.g. dividing the experimental data by its maximum plus two), or another choice of response distribution (e.g. the lognormal distribution).  In doing so, the researcher aims to assess whether other models that perform well imply the same conclusions.  To reserve space in this document, we omit this effort as well.
+
+
+## Interpreting results for a Bayesian model
+With our most detailed model, the Bayesian model, we can now turn to visualizing results.  The `bayesplot` package has a readymade function for viewing the distributions of our parameters.  Lets look at the experimental conditions.
+
+```{r}
+#| label: areas
+#| fig-height: !expr h.group
+
+# Create a vertical stack of probability density plots 
+# showing our posterior beliefs about the parameter estimates
+mcmc_areas(
+
+    # Retrieve the parameter estimates as an array
+    # Array has one row per posterior draw, one col per parameter
+    x = as.array(beta.mixed.inter.bayes), 
+
+    # Which parameters to plot
+    # brms adds the "b_" to explicit parameters in the model
+    # formula
+    pars = c(
+        "b_diet.only", 
+        "b_cdr.only", 
+        "b_sdf.only", 
+        "b_diet.cdr.only", 
+        "b_diet.sdf.only", 
+        "b_cdr.sdf.only", 
+        "b_diet.cdr.sdf"
+    ),
+
+    # Shade a maximum likelihood credible interval containing 
+    # 95% of the probability density.
+    prob = 0.95
+) + 
+    # Use the bw theme
+    theme_bw() + 
+
+    # Add labels
+    labs(
+        title = "Posterior Distributions for Experimental Effects",
+        x = "Parameter value",
+        y = "Probability Density for Parameter Beliefs"
+    )
+```
+
+We can see the posterior distributions for the parameters of interest, and their 95% credible intervals shaded.  A statistically significant result would correspond with a shaded region that does not intersect zero.  The `sdf_only` group satisfies this ask.
+
+Unlike classical modelling, we can now make sense of "nearly significant" results.  For instance, we may wish to compute the probability that a rat receiving a prebiotic diet with exposure to the SDF stressor will express lower receptor densities than a rat receiving the control diet when exposed to the SDF stressor.  We can compute this quantity in a way that accounts for both the shape of posteriors as well as the correlation between these parameters.
+
+```{r}
+#| label: probability.example.1
+
+# Retrieve posterior samples as dataframe.  Cols parameter names.
+posterior_samples <- as_draws_df( # Available for Bayesian models
+
+    # Fitted Bayesian model
+    beta.mixed.inter.bayes,
+
+    # Which parameters to extract as a dataframe 
+    variable = c("b_diet.sdf.only", "b_sdf.only")
+)
+
+
+# Compute the probability that the effect of CDR alone 
+# is greater than the effect of CDR combined with prebiotics
+posterior.probs <- posterior_samples %>%
+
+    # Compute probability that prebiotics mitigate cdr
+    summarize(
+
+        # < operator checks whether the absolute size of prebiotics + cdr
+        # is smaller than cdr alone.  i.e. diet.cdr.only posterior is closer
+        # to zero on average.
+        # mean function computes the frequency of TRUE values
+        prebiotics.mitigate.sdf = mean(  abs(b_diet.sdf.only) < abs(b_sdf.only)  )
+    )
+
+# Print the probablitiy
+posterior.probs
+```
+
+Given confidence in the model, the researcher may report that there is a `{r} posterior.probs$prebiotics.mitigate.sdf` chance that among rats exposed to the social defeat stressor, those fed a prebiotic diet experience a smaller deviation from the receptor densities of control rats.  The classical model has no counterpart to this conclusion.
+
+One might be curious about whether the `b_cdr.sdf.only` combination is an interaction effect, or plausibly just the sum of the `b_cdr.only` and `b_sdf.only` effects.  We can use the same technique as above, this time testing whether combined effect is different from sum by more than a small amount.
+
+```{r}
+#| label: probability.example.2
+
+# Retrieve posterior samples as dataframe.  Cols parameter names.
+posterior_samples <- as_draws_df( # Available for Bayesian models
+
+    # Fitted Bayesian model
+    beta.mixed.inter.bayes,
+
+    # Which parameters to extract as a dataframe 
+    variable = c("b_diet.only", "b_cdr.only", "b_diet.cdr.only")
+)
+
+
+# Compute the probability that the effect of CDR alone 
+# is greater than the effect of CDR combined with prebiotics
+posterior.probs <- posterior_samples %>%
+
+    # Compute probability that prebiotics mitigate cdr
+    summarize(
+
+        # < operator checks whether the absolute size of prebiotics + cdr
+        # is smaller than cdr alone.  i.e. diet.cdr.only posterior is closer
+        # to zero on average.
+        # mean function computes the frequency of TRUE values
+        combined.is.sum = mean(  abs( (b_diet.only + b_cdr.only) - b_diet.cdr.only) < 0.1  )
+    )
+
+# Print the probablitiy
+posterior.probs
+```
+
+Our result suggests that there is most probably an interaction effect wherein the combination is not the same as the sum.  However, there is a substantial possibility `{r}posterior.probs$combined.is.sum` that the significance of the `b_diet.cdr.only` term is by random chance.  Note that in the determination of this probability, we used the threshold `0.1` to denote that an effect is large enough to matter.
+
+
+# A comparison with literature best practices
+In the literature, the most common arrival point for this kind of experiment would be the mixed effects ANOVA with fixed effects for the `drn.region` and `rc.level`.  Let's see what we would conclude with this common test.
+
+```{r}
+#| label: literature.model
+
+# Compute a linear mixed effects model
+lit.model <- lmer(
+
+    # Identical linear predictor to beta mixed model
+    gray ~ 
+        diet.only +
+        cdr.only +
+        sdf.only + 
+        diet.cdr.only +
+        diet.sdf.only + 
+        cdr.sdf.only + 
+        diet.cdr.sdf + 
+        drn.region + 
+        rc.level +
+        (1 | rat),
+    data = df
+)
+
+# Print summary of the model without loc parameter
+anova(lit.model)
+
+
+```
+
+This mixed effects ANOVA successfuly detects the `sdf.only` effect, and it reports a plausible `diet.cdr.only` effect where our Bayesian model has slightly more confidence.  However it doesn't yield any means of assessing the core hypothesis that the prebiotic diet mitigates the stressors.  It also doesn't give us a quantitative way to easily see why it might be that the `diet.cdr.only` condition is significant while the `diet.only` and `cdr.only` conditions are not.
+
+
+Which model should we believe more?  Let's do one last predictive check
+
+```{r}
+#| label: lit.predictive
+#| fig-height: !expr 2 * h.ppc.dens
+#| warning: TRUE
+
+# Build a density plot for 10 simulated datasets
+# From the literature model, a linear mixed effects model
+lit.density.plot <-
+
+    # Create the density plots
+    ppc_dens_overlay_grouped(
+
+        y = df$gray, 
+
+        # Creating the expected array is tricky.
+        # Simulate returns a dataframe, so we call as.matrix (special array object).
+        # The matrix has transposed with one row per data point and 10 columns. t transposes
+        yrep = t(as.matrix(simulate(lit.model, nsim = 10))),
+
+        group = df$group
+    ) +
+
+    # Restrict plots to positive values
+    # Will cause warnings for negative predictions
+    scale_x_continuous(limits = c(0, 32)) + 
+
+    # Fix the scale to match between plots
+    scale_y_continuous(limits = c(0, 0.07)) +
+
+    # Apply bw theme
+    theme_bw() +
+
+    # Create title
+    labs(
+        title = "Literature Model Predictive Check"
+    )
+
+# Combine the density plots for comparison
+grid.arrange(
+
+    lit.density.plot,
+    beta.mixed.inter.bayes.density.plot + scale_y_continuous(limits = c(0, 0.07)), 
+
+    # vertical stack with title
+    ncol = 1, top = "Comparison of Final Models"
+)
+```
+
+It is clear that the Bayesian model outperforms the linear mixed effects model in most of the experimental groups because it makes better predictions.  Hidden from this plot are hundreds of negative receptor densities predicted by the literature standard model.
+
+
+# Conclusion
+
+A researcher reading this example should take away that our modelling choices can significantly affect our conclusions.  Along the way to our final model, several intermediate models showed dramatic differences.  When comparing our final model with common practices in the literature, we saw mildly different results, but also a much improved ability to interpret the results.  We comfortably claim that the choices outlined in this example should be more readily trusted because we rigourously investigated which variables to include in the model with the Adjusted-$R^2$ metric, we used predictive checking to identify the beta distribution as an appropriate response distribution, and we used Bayesian methods to overcome high variability between rats and unlock subtle insights.
+
